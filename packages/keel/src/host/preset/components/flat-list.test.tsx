@@ -625,12 +625,12 @@ test('macOS end history mounts only returned rows and keeps measured gaps stable
     await act(async () => { scroll(497 * 180); frames.flush(); });
     const shifted = requests.at(-1)!;
     expect(shifted).toContain('497');
-    expect(shifted.filter(id => !page.includes(id)).length).toBeLessThanOrEqual(4);
+    expect(shifted.filter(id => !page.includes(id)).length).toBeLessThanOrEqual(6);
     const edge = Number(shifted[0]) + 1;
     await act(async () => { scroll(edge * 180); frames.flush(); });
     expect(requests.at(-1)).toContain(String(edge - 2));
     await act(async () => { scroll(48 * 180); frames.flush(); });
-    expect(requests.at(-1)).toEqual(ids.slice(46, 54));
+    expect(requests.at(-1)).toEqual(ids.slice(36, 60));
     await act(async () => { list!.update(tree(['500', '501'])); });
     const before = native().props.children[0].props.style.height;
     const measure = (height: number) => cells()[0]!.props.onLayout({ nativeEvent: { layout: { height } } });
@@ -935,8 +935,7 @@ test.each([true, false])('macOS expands a short window after replacement (follow
     await history.measure(18000);
     expect(history.requests).toHaveLength(2);
     const next = history.requests.at(-1)!;
-    expect(next.length).toBeGreaterThanOrEqual(4);
-    expect(next.length).toBeLessThanOrEqual(9);
+    expect(next).toEqual(following ? ids.slice(-12) : ids.slice(0, 12));
     expect(next).toContain(following ? '99' : '0');
     expect(history.scrollToEnd).toHaveBeenCalledTimes(1);
   } finally {
@@ -944,7 +943,7 @@ test.each([true, false])('macOS expands a short window after replacement (follow
   }
 });
 
-test('macOS keeps the initial batch attached and clips rows only for longer histories', async () => {
+test('macOS keeps the bounded Guest window attached even in longer lists', async () => {
   const history = await mountHistory(['first', 'last']);
   const clipped = () => history.native().props.children.find(
     (child: React.ReactElement<{ nativeID?: string }>) => child.props.nativeID === 'keel-history-row'
@@ -952,7 +951,7 @@ test('macOS keeps the initial batch attached and clips rows only for longer hist
   try {
     expect(clipped()).toBe(false);
     await history.update([...Array.from({ length: 12 }, (_, i) => String(i)), 'last']);
-    expect(clipped()).toBe(true);
+    expect(clipped()).toBe(false);
     await history.update(['first', 'last']);
     expect(clipped()).toBe(false);
   } finally {
@@ -964,21 +963,21 @@ test('macOS sizes history from the viewport and measured tail instead of the row
   const ids = Array.from({ length: 22 }, (_, i) => String(i));
   const history = await mountHistory(ids);
   try {
-    expect(history.requests[0]).toEqual(ids.slice(-6));
+    expect(history.requests[0]).toEqual(ids.slice(-12));
     const cell = history.native().props.children.find(
       (child: React.ReactElement<{ nativeID?: string }>) => child.props.nativeID === 'keel-history-row'
     );
     await act(async () => { cell.props.onLayout({ nativeEvent: { layout: { height: 1600 } } }); });
     await history.measure(21 * 180 + 1600);
-    expect(history.requests.at(-1)).toEqual(['21']);
+    expect(history.requests.at(-1)).toEqual(ids.slice(-4));
     await act(async () => { cell.props.onLayout({ nativeEvent: { layout: { height: 40 } } }); });
     await history.measure(21 * 180 + 40);
-    expect(history.requests.at(-1)).toEqual(ids.slice(-7));
+    expect(history.requests.at(-1)).toEqual(ids.slice(-13));
     await act(async () => {
       history.native().props.onLayout({ nativeEvent: { layout: { width: 860, height: 1200 } } });
     });
     await history.measure(21 * 180 + 40);
-    expect(history.requests.at(-1)).toEqual(ids.slice(-11));
+    expect(history.requests.at(-1)).toEqual(ids.slice(-20));
     expect(history.scrollToEnd).toHaveBeenCalledTimes(1);
   } finally {
     await history.close();
@@ -1019,5 +1018,90 @@ test('macOS end history forwards scrollEnabled changes to its native scroll view
     expect(history().props.scrollEnabled).toBe(true);
   } finally {
     await act(async () => { list?.unmount(); });
+  }
+});
+
+test.each(['start', 'end'] as const)('a bounded %s list waits for requested cells before a distant jump', async initialScrollPosition => {
+  const frames = animationFrames();
+  const ids = Array.from({ length: 100 }, (_, i) => String(i));
+  const origin = initialScrollPosition === 'start' ? ids.slice(0, 4) : ids.slice(-4);
+  const requests: string[][] = [];
+  const moves: number[] = [];
+  const ref = React.createRef<React.ComponentRef<typeof FlatList>>();
+  const tree = (keys: string[]) => (
+    <FlatList ref={ref} rowIds={ids} windowedRows initialScrollPosition={initialScrollPosition}
+      renderedRowIds={keys} onRenderRows={rows => requests.push(rows)}>
+      {keys.map(id => <Text key={id}>{id}</Text>)}
+    </FlatList>
+  );
+  let list: ReturnType<typeof create>;
+  const native = () => list.root.findByProps({ nativeID: 'keel-history' });
+  const flush = async () => { await act(async () => frames.flush()); };
+  try {
+    await act(async () => { list = create(tree(origin), { createNodeMock: () => ({
+      scrollTo: ({ y }: { y: number }) => moves.push(y),
+      scrollToEnd: () => moves.push(17550),
+    }) }); });
+    await act(async () => {
+      native().props.onLayout({nativeEvent:{layout:{width:600,height:450}}});
+      native().props.onContentSizeChange(600,18000);
+    });
+    await flush();
+    await flush();
+    const originalY = initialScrollPosition === 'start' ? 0 : 17550;
+    expect(moves).toEqual([originalY]);
+    await act(async () => { ref.current?.scrollToOffset({offset:9000,animated:false}); });
+    const destination = requests.at(-1)!;
+    expect(destination).toContain('50');
+    expect(destination).toContain(initialScrollPosition === 'start' ? '0' : '99');
+    expect(destination).not.toContain('25');
+    expect(moves).toEqual([originalY]);
+    await act(async () => { list.update(tree(destination)); });
+    await flush();
+    expect(moves).toEqual([originalY]);
+    await act(async () => {
+      const cells = list.root.findAll(node => typeof node.type === 'string' && node.props.nativeID === 'keel-history-row');
+      for (const cell of cells) cell.props.onLayout({ nativeEvent: {layout:{ height:180 } } });
+    });
+    await flush();
+    expect(moves).toEqual([originalY,9000]);
+    expect(requests.at(-1)).not.toContain(origin[0]!);
+  } finally {
+    await act(async () => { list?.unmount(); });
+    frames.restore();
+  }
+});
+
+test('mobile follows growing content until the user scrolls away, then preserves reading position', async () => {
+  const frames = animationFrames();
+  const ids = ['a', 'b'];
+  const end = mock(() => {});
+  let list: ReturnType<typeof create>;
+  try {
+    await act(async () => {
+      list = create(<FlatList rowIds={ids} renderedRowIds={ids} windowedRows initialScrollPosition="end"
+        scrollToEndOnLayout onRenderRows={() => {}}>
+        {ids.map(id => <Text key={id}>{id}</Text>)}
+      </FlatList>, {createNodeMock: () => ({scrollToEnd: end})});
+    });
+    const native = () => list.root.findByProps({nativeID:'keel-history'}).props;
+    await act(async () => {
+      native().onLayout({nativeEvent:{layout:{width:600,height:450}}});
+      native().onContentSizeChange(600,900);
+      frames.flush();
+    });
+    expect(native().actriumScrollToEndOnLayout).toBeUndefined();
+    expect(end).toHaveBeenCalledTimes(1);
+    await act(async () => { native().onContentSizeChange(600,1100); frames.flush(); });
+    expect(end).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      native().onScroll({nativeEvent:{contentOffset:{x:0,y:300},contentSize:{height:1100},layoutMeasurement:{height:450}}});
+      native().onContentSizeChange(600,1300);
+      frames.flush();
+    });
+    expect(end).toHaveBeenCalledTimes(2);
+  } finally {
+    await act(async () => { list?.unmount(); });
+    frames.restore();
   }
 });

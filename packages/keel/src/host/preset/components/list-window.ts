@@ -1,0 +1,103 @@
+// VirtualizedList estimates both spacers from its changing average. In end-positioned
+// history this can move every row when a single large document finishes layout.
+// Keep one window of Guest rows and preserve the height of each evicted row.
+const historyEstimate = 180;
+
+export function historyLayout(ids: readonly string[], measured: Map<string, number>) {
+  const positions = new Map(ids.map((id, index) => [id, index]));
+  let offsets: number[] = [];
+  function offset(index: number) {
+    if (!offsets.length) offsets.push(0);
+    while (offsets.length <= index) {
+      const i = offsets.length - 1;
+      offsets.push(offsets[i]! + (measured.get(ids[i]!) ?? historyEstimate));
+    }
+    return offsets[index]!;
+  }
+  function indexAt(y: number, end = false) {
+    let low = 0;
+    let high = ids.length - 1;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      const bottom = offset(mid + 1);
+      if (bottom < y || (!end && bottom === y)) low = mid + 1;
+      else high = mid;
+    }
+    return low;
+  }
+  return {
+    offset,
+    indexAt,
+    positions,
+    measured: (id: string) => measured.has(id),
+    set(id: string, height: number) {
+      if (measured.get(id) === height) return;
+      measured.set(id, height);
+      offsets = [];
+    },
+    clear() {
+      measured.clear();
+      offsets = [];
+    },
+  };
+}
+
+export type HistoryLayout = ReturnType<typeof historyLayout>;
+export type HistoryWindow = {
+  inset: number;
+  first: number;
+  index: number;
+  count: number;
+  rows: string[];
+  pending?: boolean;
+};
+
+// Keep half a viewport on either side. Use measured heights for documents
+// and the same estimate as the spacers for rows the Guest has not sent yet.
+export function historyWindow(
+  ids: readonly string[],
+  layout: HistoryLayout,
+  top: number,
+  viewport: number,
+  ahead = 0
+) {
+  const count = ids.length;
+  const y = Math.max(0, Math.min(top, layout.offset(count) - viewport));
+  const first = layout.indexAt(y - viewport / 2 + Math.min(0, ahead));
+  const end = layout.indexAt(y + viewport * 1.5 + Math.max(0, ahead), true) + 1;
+  const index = layout.indexAt(y);
+  return { first, index, inset: y - layout.offset(index), count, rows: ids.slice(first, end) };
+}
+
+// Never cap visible rows. Limit speculative work when many short cells fit on screen.
+const maxExtraRows = 12;
+const minExtraRows = 2;
+
+export function rowWindow(
+  ids: readonly string[],
+  layout: HistoryLayout,
+  top: number,
+  height: number,
+  ahead: number
+): HistoryWindow {
+  const count = ids.length;
+  const y = Math.max(0, Math.min(top, layout.offset(count) - height));
+  const index = layout.indexAt(y);
+  const last = layout.indexAt(y + height, true);
+  const first = Math.max(
+    0,
+    index - maxExtraRows,
+    Math.min(index - minExtraRows, layout.indexAt(y - height * 2 + Math.min(0, ahead)))
+  );
+  const end = Math.min(
+    count,
+    last + 1 + maxExtraRows,
+    1 + Math.max(last + minExtraRows, layout.indexAt(y + height * 3 + Math.max(0, ahead), true))
+  );
+  return { first, index, inset: y - layout.offset(index), count, rows: ids.slice(first, end) };
+}
+
+export function scrollReserve(delta: number, elapsed: number, height: number, latency: number) {
+  const projected = (Math.abs(delta) * latency) / Math.max(16, elapsed);
+  return Math.sign(delta) * Math.min(height * 3, Math.max(0, projected - height * 2));
+}

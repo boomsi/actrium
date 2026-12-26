@@ -541,7 +541,7 @@ test('macOS still clears on primary mouse down and ignores a secondary click', a
   expect(clearSelection).toHaveBeenCalledTimes(1);
 });
 
-describe('desktop diagram viewport', () => {
+describe('scroll viewport', () => {
   let frame;
   const requestFrame = globalThis.requestAnimationFrame;
   function flushFrame() {
@@ -561,7 +561,7 @@ describe('desktop diagram viewport', () => {
     globalThis.requestAnimationFrame = requestFrame;
   });
 
-  for (const [os, Markdown] of [['macos', Supramark], ['windows', WindowsSupramark]]) {
+  for (const [os, Markdown] of [['macos', Supramark], ['windows', WindowsSupramark], ['ios', Supramark], ['android', Supramark]]) {
     test(`${os} publishes document-relative ranges after positioning and tracks reflow without measuring on scroll`, async () => {
       Platform.OS = os;
       const inner = {};
@@ -680,10 +680,10 @@ describe('desktop diagram viewport', () => {
     unsubscribe();
   });
 
-  test.each(['ios', 'android'])('%s preserves eager rendering even with the new renderer', async os => {
+  test.each(['ios', 'android'])('%s keeps static content outside a scroll view independent', async os => {
     Platform.OS = os;
     await act(async () => {
-      renderer = create(<GuestFlatList rowIds={['a']}><Supramark markdown="diagram" /></GuestFlatList>);
+      renderer = create(<Supramark markdown="diagram" />);
     });
     expect(renderer.root.findByType(Renderer).props.viewport).toBeUndefined();
   });

@@ -1,33 +1,37 @@
 import React from 'react';
-import { Platform, type View } from 'react-native';
+import type { View } from 'react-native';
 import type { ScrollViewProps, ScrollEvent } from 'keel/host/preset';
 
 type LayoutEvent = Parameters<NonNullable<ScrollViewProps['onLayout']>>[0];
 type Content = { getInnerViewRef?(): View | null };
 type ScrollRef = Content & { getScrollResponder?(): Content | null };
-type Document = {
+type ViewportSubscriber = {
   measure: (root: View | null) => void;
-  publish: (offset: number, height: number) => void;
+  publish: (offset: number, height: number, width: number) => void;
 };
 
+function measureSubscribers(scroll: ScrollRef | null, subscribers: Set<ViewportSubscriber>) {
+  if (!subscribers.size) return;
+  const content = scroll?.getScrollResponder?.() ?? scroll;
+  const inner = content?.getInnerViewRef?.() ?? null;
+  for (const subscriber of subscribers) subscriber.measure(inner);
+}
+
 function createViewport(waitForEnd: boolean) {
-  const documents = new Set<Document>();
+  const subscribers = new Set<ViewportSubscriber>();
   let ready = !waitForEnd;
   let offset = 0;
-  let height = 0;
+  let size = { width: 0, height: 0 };
   let scroll: ScrollRef | null = null;
   let pending = false;
 
   function refresh() {
-    if (!ready || !height || !documents.size || pending) return;
+    if (!ready || !size.height || !subscribers.size || pending) return;
     pending = true;
     // A streamed chunk can resize multiple rows and their container in one frame.
     requestAnimationFrame(() => {
       pending = false;
-      if (!documents.size) return;
-      const content = scroll?.getScrollResponder?.() ?? scroll;
-      const inner = content?.getInnerViewRef?.() ?? null;
-      for (const doc of documents) doc.measure(inner);
+      measureSubscribers(scroll, subscribers);
     });
   }
 
@@ -36,12 +40,12 @@ function createViewport(waitForEnd: boolean) {
       scroll = value;
       if (value) refresh();
     },
-    register(doc: Document) {
-      documents.add(doc);
+    register(doc: ViewportSubscriber) {
+      subscribers.add(doc);
       refresh();
-      return () => { documents.delete(doc); };
+      return () => { subscribers.delete(doc); };
     },
-    publish(doc: Document) { if (!pending) doc.publish(offset, height); },
+    publish(doc: ViewportSubscriber) { if (!pending) doc.publish(offset, size.height, size.width); },
     refresh,
     position(point: { y: number }) {
       ready = true;
@@ -49,21 +53,21 @@ function createViewport(waitForEnd: boolean) {
       refresh();
     },
     layout(event: LayoutEvent) {
-      height = event.nativeEvent.layout.height;
+      size = event.nativeEvent.layout;
       refresh();
     },
     scroll(event: ScrollEvent) {
       const { contentOffset, layoutMeasurement } = event.nativeEvent;
       offset = contentOffset.y;
-      height = layoutMeasurement.height;
+      size = layoutMeasurement;
       if (!ready || pending) return;
-      for (const doc of documents) doc.publish(offset, height);
+      for (const doc of subscribers) doc.publish(offset, size.height, size.width);
     },
   };
 }
 
 type Viewport = ReturnType<typeof createViewport>;
-export const DiagramViewportContext = React.createContext<Viewport | null>(null);
+export const ScrollViewportContext = React.createContext<Viewport | null>(null);
 
 function observe<T extends unknown[]>(callback: unknown, update: (...args: T) => void) {
   return (...args: T) => {
@@ -74,14 +78,12 @@ function observe<T extends unknown[]>(callback: unknown, update: (...args: T) =>
   };
 }
 
-export function useDiagramScroll<T>(
+export function useScrollViewport<T>(
   ref: React.ForwardedRef<T>, props: Record<string, unknown>, enabled: boolean
 ) {
-  const os: string = Platform.OS;
-  const desktop = os === 'macos' || os === 'windows';
   const waitForEnd = props.initialScrollPosition === 'end';
-  const viewport = React.useMemo(() => desktop && enabled ? createViewport(waitForEnd) : null,
-    [desktop, enabled, waitForEnd]);
+  const viewport = React.useMemo(() => enabled ? createViewport(waitForEnd) : null,
+    [enabled, waitForEnd]);
   const attach = React.useCallback((value: T | null) => {
     viewport?.attach(value as ScrollRef | null);
     if (typeof ref === 'function') ref(value);

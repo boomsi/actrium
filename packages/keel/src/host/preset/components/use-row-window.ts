@@ -1,0 +1,114 @@
+import React from 'react';
+import { StyleSheet } from 'react-native';
+import { skippedRowCallback } from '../../receiver/row-callback';
+import type { ListSize, RowsFlatListProps } from './flat-list-rows';
+import type { Motion } from './list-motion';
+import { type HistoryLayout, type HistoryWindow, rowWindow } from './list-window';
+
+function requestHistoryRows(window: HistoryWindow, send: RowsFlatListProps['onRenderRows']) {
+  window.pending = Object.is(send(window.rows), skippedRowCallback);
+  return !window.pending;
+}
+
+function useHistoryRange(props: RowsFlatListProps, layout: HistoryLayout, size: ListSize) {
+  const { rowIds: ids, onRenderRows, scrollToEndOnLayout } = props;
+  const previous = React.useRef<HistoryWindow | undefined>(undefined);
+  // A short list can grow without moving the native scroll offset. Keep the
+  // reading position or its distance to the tail, even before the next layout.
+  React.useLayoutEffect(() => {
+    const current = previous.current;
+    if (!current) return;
+    if (!ids.length) {
+      previous.current = undefined;
+      return;
+    }
+    const { first, index, count, rows } = current;
+    if (count === ids.length && rows.every((id, i) => ids[first + i] === id)) {
+      if (current.pending) requestHistoryRows(current, onRenderRows);
+      return;
+    }
+    const anchor = layout.positions.get(rows[index - first]!) ?? Math.min(ids.length - 1, index);
+    // Native anchoring adjusts the offset before the next scroll event. Keep
+    // the same offset inside the anchor if a content-size event arrives first.
+    const top =
+      scrollToEndOnLayout && !size.scrolledAway
+        ? layout.offset(ids.length) - size.viewport
+        : layout.offset(anchor) + current.inset;
+    size.offset = Math.max(0, top);
+    previous.current = rowWindow(ids, layout, top, size.viewport, 0);
+    const replacement = previous.current.rows;
+    if (
+      current.pending ||
+      rows.length !== replacement.length ||
+      rows.some((id, i) => replacement[i] !== id)
+    )
+      requestHistoryRows(previous.current, onRenderRows);
+  }, [ids, layout, onRenderRows, scrollToEndOnLayout, size]);
+  return previous;
+}
+
+export function useHistoryWindow(
+  props: RowsFlatListProps,
+  layout: HistoryLayout,
+  size: ListSize,
+  motion: Motion
+) {
+  const { rowIds: ids, onRenderRows } = props;
+  const previous = useHistoryRange(props, layout, size);
+  const style = StyleSheet.flatten(props.contentContainerStyle);
+  const padding = style?.paddingBottom ?? style?.paddingVertical ?? style?.padding;
+  return (y: number, content?: number, force = false) => {
+    if (!ids.length || !size.viewport) return false;
+    // The offset and content size come from the same native event. Measuring
+    // from the tail tolerates a pending layout change above the viewport.
+    const top =
+      content === undefined
+        ? y
+        : layout.offset(ids.length) - (content - y) + (typeof padding === 'number' ? padding : 0);
+    const next = rowWindow(ids, layout, top, size.viewport, motion.reserve);
+    const current = previous.current;
+    if (
+      !force &&
+      current &&
+      current.first === next.first &&
+      current.rows.length === next.rows.length &&
+      current.rows.every((id, i) => id === next.rows[i])
+    ) {
+      current.index = next.index;
+      current.inset = next.inset;
+      return !current.pending;
+    }
+    previous.current = next;
+    const rendered = new Set(props.renderedRowIds);
+    const missing = next.rows.filter((id) => !rendered.has(id));
+    if (missing.length) {
+      motion.requestedAt = Date.now();
+      motion.requested = missing;
+    }
+    return requestHistoryRows(previous.current, onRenderRows);
+  };
+}
+
+// A tall edge row can fill the entire viewport. Defer the rest of the Guest batch
+// through the first paint, retaining the adjacent row for compact edge items.
+export function useInitialRows(
+  props: RowsFlatListProps,
+  rows: Map<string, React.ReactNode>,
+  ready: boolean
+) {
+  const [expanded, expand] = React.useState(
+    props.initialScrollPosition !== 'end' || rows.size <= 2
+  );
+  React.useEffect(() => {
+    if (!ready || expanded) return;
+    const frame = requestAnimationFrame(() => expand(true));
+    return () => cancelAnimationFrame(frame);
+  }, [ready, expanded]);
+  if (expanded) return rows;
+  return new Map(
+    props.rowIds
+      .slice(-2)
+      .filter((id) => rows.has(id))
+      .map((id) => [id, rows.get(id)])
+  );
+}
